@@ -1,0 +1,34 @@
+name: Release
+# Когда в app/version.py меняется номер версии, собираем установщик и публикуем выпуск.
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", "build/**", ".github/workflows/release.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: v
+        run: |
+          V=$(python3 -c "import re;print(re.search(r'VERSION = \"(.+?)\"', open('app/version.py').read()).group(1))")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "v$V" >/dev/null; then echo "exists=1" >> "$GITHUB_OUTPUT"; fi
+      - name: Build installer
+        if: steps.v.outputs.exists != '1'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q nsis
+          pip install -q Pillow
+          bash build/build.sh
+      - name: Publish release
+        if: steps.v.outputs.exists != '1'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          name: NAS Cleaner ${{ steps.v.outputs.version }}
+          body_path: build/CHANGES.md
+          files: dist/NAS-Cleaner-Setup-${{ steps.v.outputs.version }}.exe
