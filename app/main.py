@@ -87,6 +87,7 @@ class Config:
 
 class Worker(QThread):
     progress = Signal(str, int, int)
+    partial = Signal(object)
     done = Signal(object)
     failed = Signal(str)
 
@@ -961,6 +962,7 @@ class MainWindow(QMainWindow):
         self.con = scanner.open_db(DB_FILE)
         quarantine.ensure_schema(self.con)
         self.worker: Worker | None = None
+        self.analysis_running = False
         self.map_path = ""
 
         self.setWindowTitle(f"{APP_NAME} {VERSION}")
@@ -1068,7 +1070,7 @@ class MainWindow(QMainWindow):
         self.c_tiff = card("TIFF", accent=TYPE_COLORS["tiff"])
         self.c_dups = card("Дубликаты", accent="#5fd08f")
         self.c_pairs = card("JPEG рядом с RAW", accent="#5fd08f")
-        self.c_old = card("Старые RAW (безопасно)", accent="#5fd08f")
+        self.c_old = card("Старые RAW без оценок", accent="#5fd08f")
         self.c_junk = card("Мусор", accent="#5fd08f")
         for i, (fr, _) in enumerate([self.c_total, self.c_raw, self.c_jpeg, self.c_tiff]):
             grid.addWidget(fr, 0, i)
@@ -1121,6 +1123,10 @@ class MainWindow(QMainWindow):
         elif act is a_proj:
             if self.projects.show_project(path):
                 self.nav.setCurrentRow(3)
+            elif not self.projects.projects:
+                QMessageBox.information(
+                    self, APP_NAME, "Список старых проектов ещё не готов: анализ идёт. "
+                    "Подождите, пока в карточках появятся цифры, и попробуйте снова.")
             else:
                 QMessageBox.information(
                     self, APP_NAME, "Эта папка не входит в старые проекты: она моложе "
@@ -1192,11 +1198,15 @@ class MainWindow(QMainWindow):
             res["pairs"] = an.raw_jpeg_pairs()
             w.progress.emit("Разбираю старые проекты…", 0, 0)
             res["projects"] = an.old_projects()
+            w.partial.emit(dict(res))          # показываем результаты, не дожидаясь долгой проверки дубликатов
             res["dups"] = an.duplicates()
             con.close()
             return res
 
-        self._start(Worker(job, root, settings, scan), self._pipeline_done)
+        self.analysis_running = True
+        w = Worker(job, root, settings, scan)
+        w.partial.connect(self._pipeline_partial)
+        self._start(w, self._pipeline_done)
 
     def _start(self, w: Worker, on_done):
         if self.worker and self.worker.isRunning():
@@ -1235,19 +1245,23 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             self.status.setText("Останавливаю…")
 
+    def _pipeline_partial(self, res):
+        self.pairs.set_groups(res["pairs"])
+        self.junk.set_groups(res["junk"])
+        self.projects.set_projects(res["projects"], self.cfg.archive_root, self.cfg.old_years)
+        self.c_pairs[1].setText(human(sum(g.size for g in res["pairs"])))
+        self.c_old[1].setText(human(sum(p.unrated_bytes for p in res["projects"])))
+        self.c_junk[1].setText(human(sum(g.size for g in res["junk"])))
+        self.c_dups[1].setText("ищу…")
+
     def _pipeline_done(self, res):
+        self.analysis_running = False
         if not res:
             self.status.setText("Остановлено. Уже прочитанное сохранено, следующее сканирование продолжит быстрее.")
             self.refresh_map()
             return
         self.dups.set_groups(res["dups"])
-        self.pairs.set_groups(res["pairs"])
-        self.junk.set_groups(res["junk"])
-        self.projects.set_projects(res["projects"], self.cfg.archive_root, self.cfg.old_years)
         self.c_dups[1].setText(human(sum(g.size for g in res["dups"])))
-        self.c_pairs[1].setText(human(sum(g.size for g in res["pairs"])))
-        self.c_old[1].setText(human(sum(p.safe_bytes for p in res["projects"])))
-        self.c_junk[1].setText(human(sum(g.size for g in res["junk"])))
         self.status.setText("Готово. Откройте разделы слева, чтобы посмотреть и выбрать, что убрать.")
         self.refresh_map()
 
