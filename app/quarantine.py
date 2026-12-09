@@ -105,7 +105,7 @@ def list_batches(con: sqlite3.Connection) -> list[tuple]:
 def restore_batch(con: sqlite3.Connection, batch_id: int,
                   progress: Callable[[int, int], None] | None = None) -> tuple[int, list[tuple[str, str]]]:
     rows = con.execute(
-        "SELECT id, src, dst FROM moves WHERE batch=? AND error IS NULL AND restored IS NULL",
+        "SELECT id, src, dst FROM moves WHERE batch=? AND error IS NULL AND restored IS NULL AND dst!=''",
         (batch_id,)).fetchall()
     ok = 0
     errors: list[tuple[str, str]] = []
@@ -126,3 +126,38 @@ def restore_batch(con: sqlite3.Connection, batch_id: int,
     if progress:
         progress(len(rows), len(rows))
     return ok, errors
+
+
+def delete_files(
+    con: sqlite3.Connection,
+    paths: Iterable[tuple[str, int]],
+    title: str,
+    progress: Callable[[int, int], None] | None = None,
+) -> tuple[int, int, list[tuple[str, str]]]:
+    """Удаляет файлы сразу, без карантина. Всё записывается в журнал (вернуть нельзя)."""
+    ensure_schema(con)
+    items = list(dict.fromkeys(paths))
+    cur = con.execute("INSERT INTO batches(created, title, qroot, files, bytes, restored) VALUES (?,?,?,0,0,NULL)",
+                      (time.time(), "Удалено навсегда: " + title, ""))
+    batch_id = cur.lastrowid
+    done = done_bytes = 0
+    errors: list[tuple[str, str]] = []
+    for i, (src, size) in enumerate(items):
+        if progress and i % 20 == 0:
+            progress(i, len(items))
+        try:
+            os.remove(src)
+            con.execute("INSERT INTO moves(batch, src, dst, size, moved) VALUES (?,?,?,?,?)",
+                        (batch_id, src, "", size, time.time()))
+            con.execute("DELETE FROM files WHERE path=?", (src,))
+            done += 1
+            done_bytes += size
+        except OSError as e:
+            errors.append((src, str(e)))
+        if i % 200 == 0:
+            con.commit()
+    con.execute("UPDATE batches SET files=?, bytes=? WHERE id=?", (done, done_bytes, batch_id))
+    con.commit()
+    if progress:
+        progress(len(items), len(items))
+    return done, done_bytes, errors

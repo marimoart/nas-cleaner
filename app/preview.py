@@ -62,7 +62,7 @@ def _embedded_jpeg(path: str, max_read: int = 80 * 1024 * 1024) -> bytes | None:
             pos = end
         else:
             pos = start + 3
-    return best if len(best) > 20000 else None
+    return best if len(best) > 8000 else None
 
 
 def _from_bytes(raw: bytes, size: QSize | None) -> QImage:

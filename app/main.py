@@ -62,7 +62,7 @@ class Config:
         self.archive_root = ""
         self.qroot = ""
         self.old_years = 4
-        self.require_jpeg = True
+        self.delete_now = False
         self.check_updates = True
         self.load()
 
@@ -127,6 +127,7 @@ class ThumbTask(QRunnable):
 class Treemap(QWidget):
     """Квадратная «карта места»: площадь прямоугольника = размер папки."""
     folderClicked = Signal(str)
+    folderMenu = Signal(str, object)
 
     def __init__(self):
         super().__init__()
@@ -246,6 +247,11 @@ class Treemap(QWidget):
         r = self._at(e.position())
         if r and not r[0].endswith("(файлы в этой папке)"):
             self.folderClicked.emit(r[0])
+
+    def contextMenuEvent(self, e):
+        r = self._at(e.pos())
+        if r and not r[0].endswith("(файлы в этой папке)"):
+            self.folderMenu.emit(r[0], e.globalPos())
 
 
 # ======================================================================== общие виджеты
@@ -494,7 +500,43 @@ class CandidatePage(QWidget):
 
 # ======================================================================== старые проекты
 
-DECISIONS = [("keep", "Оставить всё"), ("safe", "Убрать RAW без звёзд и меток"), ("all", "Убрать все RAW")]
+DECISIONS = [
+    ("keep", "Оставить всё"),
+    ("safe", "Убрать RAW без оценок, где есть JPEG"),
+    ("unrated", "Убрать все RAW без оценок"),
+    ("all", "Убрать все RAW"),
+]
+DECISION_KEYS = [k for k, _ in DECISIONS]
+
+COLS = [
+    ("Проект", "Папка проекта"),
+    ("Год", "Год съёмки по названию папки или по датам файлов"),
+    ("RAW", "Сколько RAW-файлов в проекте"),
+    ("Размер RAW", "Сколько места занимают RAW"),
+    ("★", "RAW с рейтингом звёздами: не удаляются, кроме варианта «Убрать все RAW»"),
+    ("Метки", "RAW с цветной меткой: не удаляются, кроме варианта «Убрать все RAW»"),
+    ("Экспорт", "RAW, для которых найден экспорт (JPEG/TIFF с похожим именем): не удаляются, кроме «Убрать все RAW»"),
+    ("Без оценок", "RAW без звёзд, меток и экспорта. Столько освободит вариант «Убрать все RAW без оценок»"),
+    ("…и есть JPEG", "Из них те, у которых рядом есть JPEG или TIFF того же кадра. "
+                     "Столько освободит вариант «Убрать RAW без оценок, где есть JPEG»"),
+    ("Решение", "Что сделать с RAW этого проекта"),
+]
+C_NAME, C_YEAR, C_RAW, C_RAWB, C_STAR, C_LAB, C_EXP, C_UNR, C_SAFE, C_DEC = range(10)
+
+
+class SortItem(QTableWidgetItem):
+    """Ячейка, которая сортируется по числу, а показывает текст."""
+
+    def __init__(self, text: str, key):
+        super().__init__(text)
+        self.setData(Qt.UserRole + 1, key)
+
+    def __lt__(self, other):
+        a, b = self.data(Qt.UserRole + 1), other.data(Qt.UserRole + 1)
+        try:
+            return a < b
+        except TypeError:
+            return str(a) < str(b)
 
 
 class ProjectsPage(QWidget):
@@ -513,20 +555,42 @@ class ProjectsPage(QWidget):
         self.hint.setWordWrap(True)
         lay.addWidget(self.hint)
 
+        tools = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Поиск по названию проекта…")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        tools.addWidget(self.search, 1)
+        tools.addWidget(QLabel("Для выделенных проектов:"))
+        self.bulk = QComboBox()
+        for key, label in DECISIONS:
+            self.bulk.addItem(label, key)
+        self.bulk.setCurrentIndex(2)
+        tools.addWidget(self.bulk)
+        apply_btn = QPushButton("Применить")
+        apply_btn.clicked.connect(self._apply_bulk)
+        tools.addWidget(apply_btn)
+        lay.addLayout(tools)
+
         split = QSplitter(Qt.Vertical)
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(
-            ["Проект", "Год", "RAW", "Размер RAW", "★", "Метки", "Экспорт", "Можно убрать", "Решение"])
+        self.table = QTableWidget(0, len(COLS))
+        self.table.setHorizontalHeaderLabels([c for c, _ in COLS])
+        for i, (_, tip) in enumerate(COLS):
+            self.table.horizontalHeaderItem(i).setToolTip(tip)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for c in range(1, 9):
+        hh.setSectionResizeMode(C_NAME, QHeaderView.Stretch)
+        for c in range(1, len(COLS) - 1):
             hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
-        self.table.setSortingEnabled(False)
+        hh.setSectionResizeMode(C_DEC, QHeaderView.Fixed)
+        self.table.setColumnWidth(C_DEC, 250)
+        hh.setMinimumSectionSize(40)
+        hh.setSortIndicatorShown(True)
+        hh.setSectionsClickable(True)
         self.table.currentCellChanged.connect(lambda r, *_: self._select(r))
         split.addWidget(self.table)
 
@@ -542,17 +606,55 @@ class ProjectsPage(QWidget):
         top_row.addWidget(self.proj_title, 1)
         top_row.addWidget(self.open_btn)
         bl.addLayout(top_row)
+        frow = QHBoxLayout()
+        self.f_kind = QComboBox()
+        for key, label in (("all", "Все файлы"), ("raw", "Только RAW"), ("unrated", "RAW без оценок"),
+                           ("out", "JPEG, TIFF, PSD")):
+            self.f_kind.addItem(label, key)
+        self.f_kind.currentIndexChanged.connect(lambda _: self._fill_files())
+        self.f_sort = QComboBox()
+        self.f_sort.addItem("По имени", "name")
+        self.f_sort.addItem("Сначала большие", "size")
+        self.f_sort.currentIndexChanged.connect(lambda _: self._fill_files())
+        b_chk = QPushButton("Отметить показанные")
+        b_chk.clicked.connect(lambda: self._check_visible(True))
+        b_unchk = QPushButton("Снять отметки")
+        b_unchk.clicked.connect(lambda: self._check_visible(False))
+        self.f_info = QLabel("")
+        self.f_info.setObjectName("total")
+        self.f_go = QPushButton("Убрать отмеченные файлы")
+        self.f_go.setObjectName("primary")
+        self.f_go.setEnabled(False)
+        self.f_go.clicked.connect(self._go_files)
+        frow.addWidget(QLabel("Показать:"))
+        frow.addWidget(self.f_kind)
+        frow.addWidget(self.f_sort)
+        frow.addWidget(b_chk)
+        frow.addWidget(b_unchk)
+        frow.addWidget(self.f_info, 1)
+        frow.addWidget(self.f_go)
+        bl.addLayout(frow)
         self.grid = QListWidget()
         self.grid.setViewMode(QListWidget.IconMode)
-        self.grid.setIconSize(QSize(180, 140))
+        self.grid.setIconSize(QSize(180, 120))
         self.grid.setResizeMode(QListWidget.Adjust)
+        self.grid.setMovement(QListWidget.Static)
         self.grid.setSpacing(6)
         self.grid.setUniformItemSizes(True)
+        self.grid.setWordWrap(True)
         self.grid.itemDoubleClicked.connect(
             lambda it: sys.platform == "win32" and os.startfile(it.data(Qt.UserRole)))  # type: ignore
+        self.grid.itemChanged.connect(self._file_checked)
+        self.grid.verticalScrollBar().valueChanged.connect(lambda _: self._lazy_timer.start(120))
         bl.addWidget(self.grid, 1)
         split.addWidget(bottom)
-        split.setSizes([380, 320])
+        split.setSizes([400, 360])
+        self.checked_files: dict[str, int] = {}
+        self.loaded: set[str] = set()
+        self._filling = False
+        self._lazy_timer = QTimer(self)
+        self._lazy_timer.setSingleShot(True)
+        self._lazy_timer.timeout.connect(self._load_visible)
         lay.addWidget(split, 1)
 
         bar = QHBoxLayout()
@@ -572,41 +674,132 @@ class ProjectsPage(QWidget):
         self.pool.setMaxThreadCount(4)
         self.current: analyzer.ProjectInfo | None = None
         self.root = ""
+        self._placeholder = self._make_placeholder()
 
-    def set_projects(self, projects: list[analyzer.ProjectInfo], root: str, years: int, strict: bool):
+    @staticmethod
+    def _make_placeholder() -> QIcon:
+        pm = QPixmap(180, 140)
+        pm.fill(QColor("#1f2530"))
+        p = QPainter(pm)
+        p.setPen(QColor("#6b7480"))
+        p.drawText(pm.rect(), Qt.AlignCenter, "загрузка…")
+        p.end()
+        return QIcon(pm)
+
+    # ---- данные
+    def set_projects(self, projects: list[analyzer.ProjectInfo], root: str, years: int):
+        # сохраняем уже принятые решения при повторном анализе
+        old = {p.name: p.decision for p in self.projects}
+        for p in projects:
+            p.decision = old.get(p.name, p.decision)
         self.root = root
         self.projects = projects
-        cond = " и только если от кадра остаётся JPEG или TIFF" if strict else ""
         self.hint.setText(
-            f"Проекты старше {years} лет. Программа ничего не решает за вас: выберите действие для каждого проекта. "
-            f"«Убрать RAW без звёзд и меток» не трогает кадры с рейтингом, цветной меткой или экспортом{cond}. "
+            f"Проекты старше {years} лет. Программа ничего не решает за вас: выберите действие в колонке «Решение» "
+            "или выделите несколько проектов (Ctrl/Shift + щелчок) и примените действие сразу ко всем. "
+            "Щелчок по заголовку колонки сортирует таблицу, например по размеру RAW. "
+            "Кадры со звёздами, цветной меткой или экспортом остаются при всех вариантах, кроме «Убрать все RAW». "
             "Сайдкары (.xmp, .cos) уходят вместе со своим RAW.")
+        hh = self.table.horizontalHeader()
+        sort_col, sort_order = hh.sortIndicatorSection(), hh.sortIndicatorOrder()
+        self.table.setSortingEnabled(False)
+        self.table.clearContents()
         self.table.setRowCount(len(projects))
         for r, p in enumerate(projects):
-            vals = [p.name, str(p.year), f"{p.raw_count:,}".replace(",", " "), human(p.raw_bytes),
-                    str(p.rated), str(p.labeled), str(p.exported), human(p.safe_bytes)]
-            for c, v in enumerate(vals):
-                it = QTableWidgetItem(v)
+            cells = [
+                SortItem(p.name, p.name.lower()),
+                SortItem(str(p.year), p.year),
+                SortItem(f"{p.raw_count:,}".replace(",", " "), p.raw_count),
+                SortItem(human(p.raw_bytes), p.raw_bytes),
+                SortItem(str(p.rated), p.rated),
+                SortItem(str(p.labeled), p.labeled),
+                SortItem(str(p.exported), p.exported),
+                SortItem(human(p.unrated_bytes), p.unrated_bytes),
+                SortItem(human(p.safe_bytes), p.safe_bytes),
+                SortItem("", DECISION_KEYS.index(p.decision)),
+            ]
+            cells[0].setData(Qt.UserRole, r)          # номер проекта в self.projects
+            for c, it in enumerate(cells):
                 if c:
                     it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.table.setItem(r, c, it)
             combo = QComboBox()
             for key, label in DECISIONS:
                 combo.addItem(label, key)
-            combo.setCurrentIndex([k for k, _ in DECISIONS].index(p.decision))
+            combo.setCurrentIndex(DECISION_KEYS.index(p.decision))
             combo.currentIndexChanged.connect(lambda _i, p=p, combo=combo: self._decide(p, combo))
-            self.table.setCellWidget(r, 8, combo)
+            self.table.setCellWidget(r, C_DEC, combo)
+        self.table.setSortingEnabled(True)
+        if sort_col >= 0 and self.table.property("sorted"):
+            self.table.sortItems(sort_col, sort_order)
+        else:
+            self.table.sortItems(C_RAWB, Qt.DescendingOrder)   # по умолчанию самые объёмные сверху
+        self.table.setProperty("sorted", True)
+        self._filter(self.search.text())
         self._recount()
+
+    def project_at(self, row: int) -> analyzer.ProjectInfo | None:
+        it = self.table.item(row, C_NAME)
+        if it is None:
+            return None
+        idx = it.data(Qt.UserRole)
+        return self.projects[idx] if idx is not None and 0 <= idx < len(self.projects) else None
+
+    def _row_of(self, p: analyzer.ProjectInfo) -> int:
+        idx = self.projects.index(p)
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, C_NAME)
+            if it and it.data(Qt.UserRole) == idx:
+                return r
+        return -1
 
     def _decide(self, p, combo):
         p.decision = combo.currentData()
+        r = self._row_of(p)
+        if r >= 0:
+            self.table.item(r, C_DEC).setData(Qt.UserRole + 1, DECISION_KEYS.index(p.decision))
         self._recount()
+
+    def _apply_bulk(self):
+        rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
+        if not rows:
+            QMessageBox.information(self, APP_NAME, "Сначала выделите проекты в таблице (Ctrl или Shift + щелчок).")
+            return
+        key = self.bulk.currentData()
+        for r in rows:
+            combo = self.table.cellWidget(r, C_DEC)
+            if combo:
+                combo.setCurrentIndex(DECISION_KEYS.index(key))   # вызовет _decide
+
+    def _filter(self, text: str):
+        t = text.strip().lower()
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, C_NAME)
+            self.table.setRowHidden(r, bool(t) and (it is None or t not in it.text().lower()))
+
+    def show_project(self, folder: str) -> bool:
+        """Выделяет проект, к которому относится папка (вызывается с карты места)."""
+        folder = os.path.normpath(folder)
+        best, best_len = -1, -1
+        for r in range(self.table.rowCount()):
+            p = self.project_at(r)
+            if not p:
+                continue
+            path = os.path.normpath(os.path.join(self.root, p.name))
+            if (folder == path or folder.startswith(path + os.sep) or path.startswith(folder + os.sep)) \
+                    and len(path) > best_len:
+                best, best_len = r, len(path)
+        if best < 0:
+            return False
+        self.search.clear()
+        self.table.selectRow(best)
+        self.table.scrollToItem(self.table.item(best, C_NAME), QAbstractItemView.PositionAtCenter)
+        return True
 
     def selected(self) -> list[tuple[str, int]]:
         out = []
         for p in self.projects:
-            items = p.safe_raw if p.decision == "safe" else p.all_raw if p.decision == "all" else []
-            for it in items:
+            for it in p.items_for(p.decision):
                 out.append((it.path, it.size))
                 out += [(x, 0) for x in it.extra]
         return out
@@ -614,41 +807,141 @@ class ProjectsPage(QWidget):
     def _recount(self):
         sel = self.selected()
         n = sum(1 for p in self.projects if p.decision != "keep")
-        safe_total = sum(p.safe_bytes for p in self.projects)
         self.total.setText(
-            f"Решений: {n} из {len(self.projects)} проектов · выбрано {human(sum(s for _, s in sel))}"
-            f" · всего можно безопасно убрать {human(safe_total)}")
+            f"Решений: {n} из {len(self.projects)} проектов · выбрано к переносу {human(sum(s for _, s in sel))}"
+            f" · без оценок всего {human(sum(p.unrated_bytes for p in self.projects))}")
         self.go.setEnabled(bool(sel))
 
+    # ---- файлы проекта
     def _select(self, row: int):
-        if row < 0 or row >= len(self.projects):
+        p = self.project_at(row)
+        if not p or p is self.current:
             return
-        p = self.projects[row]
         self.current = p
         self.open_btn.setEnabled(True)
         self.proj_title.setText(
             f"{p.name}  ·  {p.year}  ·  RAW: {p.raw_count} ({human(p.raw_bytes)}), JPEG/TIFF рядом: {p.with_jpeg}")
+        self._fill_files()
+
+    def _fill_files(self):
+        p = self.current
         self.grid.clear()
         self.token += 1
         self.pool.clear()
-        paths = p.previews[:120] or [i.path for i in p.all_raw[:60]]
-        for path in paths:
-            it = QListWidgetItem(os.path.basename(path))
+        self.loaded.clear()
+        if not p:
+            return
+        kind = self.f_kind.currentData()
+        files = p.files
+        if kind == "raw":
+            files = [f for f in files if f[2] == "raw"]
+        elif kind == "unrated":
+            unr = {i.path for i in p.unrated_raw}
+            files = [f for f in files if f[0] in unr]
+        elif kind == "out":
+            files = [f for f in files if f[2] in ("jpeg", "tiff", "image")]
+        if self.f_sort.currentData() == "size":
+            files = sorted(files, key=lambda f: -f[1])
+        else:
+            files = sorted(files, key=lambda f: os.path.basename(f[0]).lower())
+        self._filling = True
+        for path, size, k, rating, label in files[:3000]:
+            marks = ""
+            if (rating or 0) > 0:
+                marks += "  " + "★" * min(rating, 5)
+            if label:
+                marks += "  ●"
+            it = QListWidgetItem(self._placeholder, f"{os.path.basename(path)}\n{human(size)}{marks}")
             it.setData(Qt.UserRole, path)
-            it.setToolTip(path)
-            it.setSizeHint(QSize(196, 172))
+            it.setData(Qt.UserRole + 1, size)
+            it.setToolTip(f"{path}\n{human(size)}")
+            it.setSizeHint(QSize(196, 178))
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if path in self.checked_files else Qt.Unchecked)
             self.grid.addItem(it)
-            self.pool.start(ThumbTask(path, 220, self.token, self.signals))
+        self._filling = False
+        if len(files) > 3000:
+            self.f_info.setText(f"Показаны первые 3000 из {len(files)}")
+        self._update_files_info()
+        self._lazy_timer.start(50)
+
+    def _load_visible(self):
+        vp = self.grid.viewport().rect()
+        n = 0
+        for i in range(self.grid.count()):
+            it = self.grid.item(i)
+            path = it.data(Qt.UserRole)
+            if path in self.loaded:
+                continue
+            if self.grid.visualItemRect(it).intersects(vp.adjusted(0, -200, 0, 600)):
+                self.loaded.add(path)
+                self.pool.start(ThumbTask(path, 200, self.token, self.signals))
+                n += 1
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "_lazy_timer"):
+            self._lazy_timer.start(150)
 
     def _thumb(self, path, img, token):
-        if token != self.token or img.isNull():
+        if token != self.token:
             return
-        pm = QPixmap.fromImage(img)
+        if img.isNull():
+            pm = QPixmap(180, 120)
+            pm.fill(QColor("#1f2530"))
+            pt = QPainter(pm)
+            pt.setPen(QColor("#6b7480"))
+            pt.drawText(pm.rect(), Qt.AlignCenter, os.path.splitext(path)[1].upper().lstrip(".") or "файл")
+            pt.end()
+        else:
+            pm = QPixmap.fromImage(img)
         for i in range(self.grid.count()):
             it = self.grid.item(i)
             if it.data(Qt.UserRole) == path:
                 it.setIcon(QIcon(pm))
                 break
+
+    def _file_checked(self, it: QListWidgetItem):
+        if self._filling:
+            return
+        path = it.data(Qt.UserRole)
+        if it.checkState() == Qt.Checked:
+            self.checked_files[path] = it.data(Qt.UserRole + 1) or 0
+        else:
+            self.checked_files.pop(path, None)
+        self._update_files_info()
+
+    def _check_visible(self, on: bool):
+        self._filling = True
+        for i in range(self.grid.count()):
+            it = self.grid.item(i)
+            it.setCheckState(Qt.Checked if on else Qt.Unchecked)
+            path = it.data(Qt.UserRole)
+            if on:
+                self.checked_files[path] = it.data(Qt.UserRole + 1) or 0
+            else:
+                self.checked_files.pop(path, None)
+        self._filling = False
+        self._update_files_info()
+
+    def _update_files_info(self):
+        n = len(self.checked_files)
+        self.f_info.setText(f"Отмечено файлов: {n}, {human(sum(self.checked_files.values()))}" if n else "")
+        self.f_go.setEnabled(bool(n))
+
+    def _go_files(self):
+        out = []
+        extras = {}
+        for p in self.projects:
+            extras.update(p.extras)
+        for path, size in self.checked_files.items():
+            out.append((path, size))
+            out += [(x, 0) for x in extras.get(path, [])]
+        self.moveRequested.emit(out, "Отдельные файлы")
+
+    def clear_checked(self):
+        self.checked_files.clear()
+        self._update_files_info()
 
     def _open_folder(self):
         if self.current:
@@ -722,6 +1015,7 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
         self._build_quarantine()
         self._build_settings()
+        self._update_action_labels()
         self.nav.setCurrentRow(0)
 
         if self.cfg.archive_root:
@@ -800,8 +1094,10 @@ class MainWindow(QMainWindow):
         lay.addLayout(mrow)
         self.treemap = Treemap()
         self.treemap.folderClicked.connect(self._map_into)
+        self.treemap.folderMenu.connect(self._map_menu)
         lay.addWidget(self.treemap, 1)
-        tip = QLabel("Двойной щелчок по прямоугольнику открывает папку внутри карты.")
+        tip = QLabel("Двойной щелчок открывает папку внутри карты. Правый щелчок: найти проект в «Старых проектах» "
+                     "или открыть папку в Проводнике.")
         tip.setObjectName("hint")
         lay.addWidget(tip)
         self.stack.addWidget(page)
@@ -810,6 +1106,25 @@ class MainWindow(QMainWindow):
         d = QFileDialog.getExistingDirectory(self, "Папка архива", self.root_edit.text() or "Z:\\")
         if d:
             self.root_edit.setText(os.path.normpath(d))
+
+    def _map_menu(self, path, pos):
+        from PySide6.QtWidgets import QMenu
+        m = QMenu(self)
+        a_in = m.addAction("Открыть внутри карты")
+        a_proj = m.addAction("Показать в «Старых проектах»")
+        a_exp = m.addAction("Открыть в Проводнике")
+        act = m.exec(pos)
+        if act is a_in:
+            self._map_into(path)
+        elif act is a_exp:
+            open_in_explorer(path)
+        elif act is a_proj:
+            if self.projects.show_project(path):
+                self.nav.setCurrentRow(3)
+            else:
+                QMessageBox.information(
+                    self, APP_NAME, "Эта папка не входит в старые проекты: она моложе "
+                    f"{self.cfg.old_years} лет или в ней нет RAW. Срок можно изменить в настройках.")
 
     def _map_into(self, path):
         self.map_path = path
@@ -849,7 +1164,7 @@ class MainWindow(QMainWindow):
             self.cfg.archive_root = root
             self.cfg.save()
             self.map_path = ""
-        settings = analyzer.Settings(old_years=self.cfg.old_years, require_jpeg_for_old_raw=self.cfg.require_jpeg)
+        settings = analyzer.Settings(old_years=self.cfg.old_years)
 
         def job(w: Worker, root: str, settings, do_scan: bool):
             con = scanner.open_db(DB_FILE)
@@ -928,7 +1243,7 @@ class MainWindow(QMainWindow):
         self.dups.set_groups(res["dups"])
         self.pairs.set_groups(res["pairs"])
         self.junk.set_groups(res["junk"])
-        self.projects.set_projects(res["projects"], self.cfg.archive_root, self.cfg.old_years, self.cfg.require_jpeg)
+        self.projects.set_projects(res["projects"], self.cfg.archive_root, self.cfg.old_years)
         self.c_dups[1].setText(human(sum(g.size for g in res["dups"])))
         self.c_pairs[1].setText(human(sum(g.size for g in res["pairs"])))
         self.c_old[1].setText(human(sum(p.safe_bytes for p in res["projects"])))
@@ -938,32 +1253,64 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- карантин
     def move_files(self, items: list, title: str):
-        items = [(p, s) for p, s in items]
+        items = list(dict.fromkeys((p, s) for p, s in items))
         if not items:
             return
-        qroot = self.cfg.quarantine_root
         total = sum(s for _, s in items)
-        ans = QMessageBox.question(
-            self, APP_NAME,
-            f"Перенести {len(items):,} файлов ({human(total)}) в карантин?\n\n{qroot}\n\n"
-            "Файлы не удаляются. Их можно вернуть на место в разделе «Карантин».".replace(",", " "))
-        if ans != QMessageBox.Yes:
-            return
         root = self.cfg.archive_root
+        n = f"{len(items):,}".replace(",", " ")
+        if self.cfg.delete_now:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle(APP_NAME)
+            box.setText(f"Удалить навсегда {n} файлов ({human(total)})?")
+            box.setInformativeText("Карантин выключен в настройках: файлы будут стёрты с NAS сразу, "
+                                   "вернуть их из программы будет нельзя.")
+            yes = box.addButton("Удалить навсегда", QMessageBox.DestructiveRole)
+            box.addButton("Отмена", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is not yes:
+                return
 
-        def job(w: Worker):
-            con = scanner.open_db(DB_FILE)
-            r = quarantine.move_to_quarantine(con, root, qroot, items, title, lambda i, n: w.progress.emit(
-                f"Переношу в карантин: {i:,} из {n:,}".replace(",", " "), i, n))
-            scanner.build_dir_sizes(con, root)
-            con.close()
-            return r
+            def job(w: Worker):
+                con = scanner.open_db(DB_FILE)
+                r = quarantine.delete_files(con, items, title, lambda i, n: w.progress.emit(
+                    f"Удаляю: {i:,} из {n:,}".replace(",", " "), i, n))
+                scanner.build_dir_sizes(con, root)
+                con.close()
+                return r + (True,)
+        else:
+            qroot = self.cfg.quarantine_root
+            ans = QMessageBox.question(
+                self, APP_NAME,
+                f"Перенести {n} файлов ({human(total)}) в карантин?\n\n{qroot}\n\n"
+                "Файлы не удаляются. Их можно вернуть на место в разделе «Карантин».")
+            if ans != QMessageBox.Yes:
+                return
+
+            def job(w: Worker):
+                con = scanner.open_db(DB_FILE)
+                r = quarantine.move_to_quarantine(con, root, qroot, items, title, lambda i, n: w.progress.emit(
+                    f"Переношу в карантин: {i:,} из {n:,}".replace(",", " "), i, n))
+                scanner.build_dir_sizes(con, root)
+                con.close()
+                return r + (False,)
 
         self._start(Worker(job), self._moved)
 
+    def _update_action_labels(self):
+        verb = "Удалить" if self.cfg.delete_now else "Перенести"
+        tail = "навсегда" if self.cfg.delete_now else "в карантин"
+        for page in (self.dups, self.pairs, self.junk):
+            page.go.setText(f"{verb} отмеченное {tail}")
+        self.projects.go.setText(f"{verb} выбранные RAW {tail}")
+        self.projects.f_go.setText(("Удалить" if self.cfg.delete_now else "Убрать") + " отмеченные файлы")
+
     def _moved(self, res):
-        moved, size, errors = res
-        msg = f"Перенесено {moved:,} файлов, освобождено в архиве {human(size)}.".replace(",", " ")
+        moved, size, errors, deleted = res
+        self.projects.clear_checked()
+        msg = (f"{'Удалено' if deleted else 'Перенесено в карантин'} {moved:,} файлов, "
+               f"{human(size)}.").replace(",", " ")
         if errors:
             msg += f"\n\nНе удалось перенести {len(errors)}:\n" + "\n".join(f"{p}: {e}" for p, e in errors[:10])
         QMessageBox.information(self, APP_NAME, msg)
@@ -1011,7 +1358,7 @@ class MainWindow(QMainWindow):
         self._batches = rows
         for r, (bid, created, title, qroot, files, size, restored) in enumerate(rows):
             vals = [time.strftime("%d.%m.%Y %H:%M", time.localtime(created)), title, str(files), human(size),
-                    "возвращено" if restored else "в карантине"]
+                    "удалено навсегда" if not qroot else "возвращено" if restored else "в карантине"]
             for c, v in enumerate(vals):
                 self.q_table.setItem(r, c, QTableWidgetItem(v))
 
@@ -1065,9 +1412,6 @@ class MainWindow(QMainWindow):
         r1.addWidget(self.s_years)
         r1.addStretch(1)
         lay.addLayout(r1)
-        self.s_strict = QCheckBox("Предлагать убрать старый RAW, только если от кадра остаётся JPEG или TIFF")
-        self.s_strict.setChecked(self.cfg.require_jpeg)
-        lay.addWidget(self.s_strict)
 
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("Папка карантина:"))
@@ -1080,6 +1424,16 @@ class MainWindow(QMainWindow):
         qh.setObjectName("hint")
         qh.setWordWrap(True)
         lay.addWidget(qh)
+
+        self.s_del = QCheckBox("Удалять сразу, без карантина")
+        self.s_del.setChecked(self.cfg.delete_now)
+        lay.addWidget(self.s_del)
+        dh = QLabel("Файлы будут стираться с NAS сразу, вернуть их кнопкой будет нельзя. "
+                    "Если на Synology для общей папки включена корзина (#recycle), удалённое попадёт туда. "
+                    "Перед каждым удалением программа всё равно спросит подтверждение.")
+        dh.setObjectName("hint")
+        dh.setWordWrap(True)
+        lay.addWidget(dh)
 
         self.s_upd = QCheckBox("Проверять обновления при запуске")
         self.s_upd.setChecked(self.cfg.check_updates)
@@ -1102,9 +1456,10 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(page)
 
     def _save_settings(self):
-        changed = (self.s_years.value() != self.cfg.old_years or self.s_strict.isChecked() != self.cfg.require_jpeg)
+        changed = self.s_years.value() != self.cfg.old_years
         self.cfg.old_years = self.s_years.value()
-        self.cfg.require_jpeg = self.s_strict.isChecked()
+        self.cfg.delete_now = self.s_del.isChecked()
+        self._update_action_labels()
         self.cfg.qroot = self.s_q.text().strip()
         self.cfg.check_updates = self.s_upd.isChecked()
         self.cfg.save()
@@ -1177,6 +1532,11 @@ QTreeWidget, QTableWidget, QListWidget { background: #171b22; alternate-backgrou
     border: 1px solid #262c37; border-radius: 10px; gridline-color: #262c37; }
 QHeaderView::section { background: #1b1f27; border: none; border-bottom: 1px solid #262c37; padding: 6px; color: #9aa4b2; }
 QTreeWidget::item:selected, QTableWidget::item:selected, QListWidget::item:selected { background: #233044; }
+QListWidget::indicator, QTreeWidget::indicator { width: 16px; height: 16px; border: 1px solid #5c6678;
+    border-radius: 4px; background: #11151b; }
+QListWidget::indicator:checked, QTreeWidget::indicator:checked { background: #2f7de1; border-color: #2f7de1;
+    image: none; }
+QTreeWidget::indicator:indeterminate { background: #2a4a75; border-color: #2f7de1; }
 QProgressBar { background: #1b1f27; border: none; border-radius: 3px; }
 QProgressBar::chunk { background: #2f7de1; border-radius: 3px; }
 QSplitter::handle { background: transparent; }

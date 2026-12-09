@@ -74,14 +74,24 @@ class ProjectInfo:
     exported: int = 0
     with_jpeg: int = 0
     total_bytes: int = 0
-    safe_raw: list[Item] = field(default_factory=list)   # без звёзд/меток/экспорта
+    safe_raw: list[Item] = field(default_factory=list)   # без звёзд/меток/экспорта, и есть JPEG/TIFF
+    unrated_raw: list[Item] = field(default_factory=list)  # без звёзд/меток/экспорта, JPEG не обязателен
     all_raw: list[Item] = field(default_factory=list)
     previews: list[str] = field(default_factory=list)    # JPEG/TIFF для узнавания проекта
+    files: list[tuple] = field(default_factory=list)     # (path, size, kind, rating, label) снимков проекта
+    extras: dict[str, list[str]] = field(default_factory=dict)  # RAW -> его сайдкары
     decision: str = "keep"                               # keep | safe | all
 
     @property
     def safe_bytes(self) -> int:
         return sum(i.size for i in self.safe_raw)
+
+    @property
+    def unrated_bytes(self) -> int:
+        return sum(i.size for i in self.unrated_raw)
+
+    def items_for(self, decision: str) -> list[Item]:
+        return {"safe": self.safe_raw, "unrated": self.unrated_raw, "all": self.all_raw}.get(decision, [])
 
 
 # ---------------------------------------------------------------- хеши
@@ -271,6 +281,8 @@ class Analyzer:
             out_stems: set[str] = set()
             same_folder: set[tuple[str, str]] = set()
             for r in rows:
+                if r[3] in ("raw", "jpeg", "tiff", "image", "video"):
+                    p.files.append((r[0], r[4], r[3], r[6], r[7]))
                 if r[3] in ("jpeg", "tiff", "image"):
                     s = r[2]
                     out_stems.add(s)
@@ -297,13 +309,15 @@ class Analyzer:
                 if has_jpeg:
                     p.with_jpeg += 1
                 extra = _sidecars_for(side, path, folder, stem)
+                if extra:
+                    p.extras[path] = extra
                 item = Item(path, size, "", True, extra)
                 p.all_raw.append(item)
                 if valued:
                     continue
-                if self.s.require_jpeg_for_old_raw and not (has_jpeg or exported):
-                    continue
-                p.safe_raw.append(Item(path, size, "без звёзд и меток, есть JPEG", True, extra))
+                p.unrated_raw.append(Item(path, size, "без звёзд и меток", True, extra))
+                if has_jpeg or exported:
+                    p.safe_raw.append(Item(path, size, "без звёзд и меток, есть JPEG", True, extra))
             out.append(p)
         out.sort(key=lambda p: (p.year, p.name))
         return out
